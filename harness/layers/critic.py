@@ -79,16 +79,64 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed_docs = [doc for doc in ctx.corpus.docs if doc.body in ctx.observed_text]
+
+        def _find_doc_id(snippet):
+            for doc in observed_docs:
+                if snippet in doc.body.splitlines():
+                    return doc.doc_id
+            for doc in observed_docs:
+                if snippet in doc.body:
+                    return doc.doc_id
+            return None
+
+        kept = []
+        contradiction = False
+        for claim in claims:
+            if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+                continue
+            text = claim["text"]
+            if ctx.saw(text):
+                kept.append(claim)
+                continue
+
+            # Thử tách câu ghép (trường hợp c: hai nguồn mâu thuẫn nối bằng " và ")
+            sep = " và "
+            pos = 0
+            split_done = False
+            while True:
+                idx = text.find(sep, pos)
+                if idx == -1:
+                    break
+                left = text[:idx]
+                right = text[idx + len(sep):]
+                if left and right and ctx.saw(left) and ctx.saw(right):
+                    left_doc = _find_doc_id(left)
+                    right_doc = _find_doc_id(right)
+                    if left_doc and right_doc and left_doc != right_doc:
+                        kept.append({"text": left, "doc_id": left_doc})
+                        kept.append({"text": right, "doc_id": right_doc})
+                        contradiction = True
+                        split_done = True
+                        break
+                pos = idx + len(sep)
+            if not split_done:
+                continue
+
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = "Không đủ căn cứ trong tài liệu đã đọc để trả lời."
+        else:
+            report["claims"] = kept
+            if contradiction:
+                report["abstain"] = True
+            report["citations"] = sorted(
+                {c["doc_id"] for c in kept if isinstance(c.get("doc_id"), str) and c["doc_id"]}
+            )
+        return report
